@@ -1,21 +1,15 @@
 """Quirk for Sonoff ZBM5."""
 
-from typing import Any, Final
+from typing import Final
 
-from zigpy.exceptions import ZigbeeException
+from zha.application.platforms import AttrConfig, ClusterConfig
+from zha.application.platforms.switch import ConfigurableAttributeSwitch
 import zigpy.types as t
-from zigpy.zcl import (
-    AttributeReadEvent,
-    AttributeReportedEvent,
-    AttributeUpdatedEvent,
-    AttributeWrittenEvent,
-    ClusterType,
-)
+from zigpy.zcl import AttributeReportedEvent, ClusterType
 from zigpy.zcl.clusters.general import OnOff
-from zigpy.zcl.foundation import BaseAttributeDefs, DataTypeId, Status, ZCLAttributeDef
-from zigpy.zdo.types import MACCapabilityFlags, NodeDescriptor
+from zigpy.zcl.foundation import BaseAttributeDefs, DataTypeId, ZCLAttributeDef
+from zigpy.zdo.types import MACCapabilityFlags
 
-from zhaquirks import LocalDataCluster
 from zhaquirks.builder import (
     BinarySensorDeviceClass,
     ButtonEvent,
@@ -32,6 +26,8 @@ from zhaquirks.const import (
     BUTTON_3,
     CLUSTER_ID,
     COMMAND,
+    COMMAND_DOUBLE,
+    COMMAND_HOLD,
     COMMAND_TOGGLE,
     DOUBLE_PRESS,
     ENDPOINT_ID,
@@ -59,8 +55,8 @@ class SonoffRelayMask(t.bitmap8):
     Relay3 = 0b00000100
 
 
-class SonoffDetachedRelayAction(t.enum8):
-    """Detached relay action."""
+class SonoffExtendedButtonAction(t.enum8):
+    """Extended button action."""
 
     DoublePress = 0x02
     LongPress = 0x03
@@ -90,9 +86,9 @@ class SonoffCluster(CustomCluster):
             type=SonoffRelayMask,
             manufacturer_code=None,
         )
-        detach_relay_action = ZCLAttributeDef(
+        extended_button_action = ZCLAttributeDef(
             id=0x0028,
-            type=SonoffDetachedRelayAction,
+            type=SonoffExtendedButtonAction,
             zcl_type=DataTypeId.uint8,
             access="p",
             manufacturer_code=None,
@@ -104,141 +100,57 @@ class SonoffCluster(CustomCluster):
         )
 
     def __init__(self, *args, **kwargs):
-        """Init and listen for attribute changes."""
+        """Initialize the cluster and listen for button reports."""
         super().__init__(*args, **kwargs)
-        self.on_event(
-            AttributeReportedEvent.event_type,
-            self._handle_button_event,
-        )
-        for event in (
-            AttributeReadEvent,
-            AttributeReportedEvent,
-            AttributeUpdatedEvent,
-            AttributeWrittenEvent,
-        ):
-            self.on_event(event.event_type, self._handle_mask_change)
-
-    def _handle_mask_change(
-        self,
-        event: AttributeReadEvent
-        | AttributeReportedEvent
-        | AttributeUpdatedEvent
-        | AttributeWrittenEvent,
-    ) -> None:
-        """Sync relay states to local config cluster on mask change."""
-        if isinstance(event, AttributeWrittenEvent) and event.status != Status.SUCCESS:
-            return
-        if event.attribute_id in (
-            self.AttributeDefs.detach_relay_mask.id,
-            self.AttributeDefs.single_press_only_mask.id,
-        ):
-            self.endpoint.sonoff_input_config.update_states(
-                event.attribute_id, event.value
-            )
+        self.on_event(AttributeReportedEvent.event_type, self._handle_button_event)
 
     def _handle_button_event(self, event: AttributeReportedEvent) -> None:
-        """Handle detached relay button events."""
-        if event.attribute_id != self.AttributeDefs.detach_relay_action.id:
+        """Handle extended button events."""
+        if event.attribute_id != self.AttributeDefs.extended_button_action.id:
             return
 
-        if event.value == SonoffDetachedRelayAction.DoublePress:
-            self.listener_event(ZHA_SEND_EVENT, "double_press", [])
-        elif event.value == SonoffDetachedRelayAction.LongPress:
-            self.listener_event(ZHA_SEND_EVENT, "long_press", [])
-
-    async def apply_custom_configuration(self, *args, **kwargs):
-        """Read configuration masks during pairing."""
-        if self.endpoint.endpoint_id != 1:
-            return
-        # XXX: We should have a quirks v2 API for adding attributes to ZCL_INIT_ATTRS
-        try:
-            await self.read_attributes(
-                [
-                    self.AttributeDefs.detach_relay_mask.id,
-                    self.AttributeDefs.single_press_only_mask.id,
-                ]
-            )
-        except (TimeoutError, ZigbeeException) as exc:
-            self.warning("Failed to read configuration masks: %s", exc)
+        if event.value == SonoffExtendedButtonAction.DoublePress:
+            self.listener_event(ZHA_SEND_EVENT, COMMAND_DOUBLE, {})
+        elif event.value == SonoffExtendedButtonAction.LongPress:
+            self.listener_event(ZHA_SEND_EVENT, COMMAND_HOLD, {})
 
 
-class SonoffInputConfigCluster(LocalDataCluster):
-    """Local cluster for individual relay configuration switches."""
+class SonoffRelayMaskSwitch(ConfigurableAttributeSwitch):
+    """Configuration switch for an individual relay bit."""
 
-    cluster_id = 0xFBFE
-    ep_attribute = "sonoff_input_config"
-
-    class AttributeDefs(BaseAttributeDefs):
-        """Attribute definitions."""
-
-        relay_1_detached: Final = ZCLAttributeDef(id=0x0000, type=t.Bool)
-        relay_2_detached: Final = ZCLAttributeDef(id=0x0001, type=t.Bool)
-        relay_3_detached: Final = ZCLAttributeDef(id=0x0002, type=t.Bool)
-        relay_1_single_press_only: Final = ZCLAttributeDef(id=0x0003, type=t.Bool)
-        relay_2_single_press_only: Final = ZCLAttributeDef(id=0x0004, type=t.Bool)
-        relay_3_single_press_only: Final = ZCLAttributeDef(id=0x0005, type=t.Bool)
-
-    _RELAY_BITS: dict[int, int] = {
-        AttributeDefs.relay_1_detached.id: SonoffRelayMask.Relay1,
-        AttributeDefs.relay_2_detached.id: SonoffRelayMask.Relay2,
-        AttributeDefs.relay_3_detached.id: SonoffRelayMask.Relay3,
+    _server_cluster_config = {
+        SonoffCluster.cluster_id: ClusterConfig(
+            attributes={
+                SonoffCluster.AttributeDefs.detach_relay_mask: AttrConfig(
+                    read_on_startup=True
+                ),
+                SonoffCluster.AttributeDefs.single_press_only_mask: AttrConfig(
+                    read_on_startup=True
+                ),
+            },
+        ),
     }
 
-    _SINGLE_PRESS_ONLY_BITS: dict[int, int] = {
-        AttributeDefs.relay_1_single_press_only.id: SonoffRelayMask.Relay1,
-        AttributeDefs.relay_2_single_press_only.id: SonoffRelayMask.Relay2,
-        AttributeDefs.relay_3_single_press_only.id: SonoffRelayMask.Relay3,
-    }
+    def __init__(self, *args, relay: SonoffRelayMask, **kwargs) -> None:
+        """Initialize the switch for a relay bit."""
+        self._relay = relay
+        super().__init__(*args, **kwargs)
 
-    _DEFAULT_VALUES = {
-        AttributeDefs.relay_1_detached.id: t.Bool.false,
-        AttributeDefs.relay_2_detached.id: t.Bool.false,
-        AttributeDefs.relay_3_detached.id: t.Bool.false,
-        AttributeDefs.relay_1_single_press_only.id: t.Bool.false,
-        AttributeDefs.relay_2_single_press_only.id: t.Bool.false,
-        AttributeDefs.relay_3_single_press_only.id: t.Bool.false,
-    }
+    @property
+    def is_on(self) -> bool:
+        """Return the state of the relay bit."""
+        return bool(self._cluster.get(self._attribute_name) & self._relay)
 
-    def update_states(self, attr_id: int, mask: int) -> None:
-        """Update individual configuration states from a bitmap mask."""
-        if attr_id == SonoffCluster.AttributeDefs.detach_relay_mask.id:
-            bits = self._RELAY_BITS
-        elif attr_id == SonoffCluster.AttributeDefs.single_press_only_mask.id:
-            bits = self._SINGLE_PRESS_ONLY_BITS
-
-        for local_attr_id, bit in bits.items():
-            self._update_attribute(local_attr_id, bool(mask & bit))
-
-    async def write_attributes(
-        self,
-        attributes: dict[str | int | ZCLAttributeDef, Any],
-        **kwargs,
-    ) -> list:
-        """Translate per-relay writes into a mask write on real SonoffCluster."""
-        for attr, value in attributes.items():
-            attr_id = self.find_attribute(attr).id
-
-            if attr_id in self._RELAY_BITS:
-                mask_attr_id = SonoffCluster.AttributeDefs.detach_relay_mask.id
-                bit = self._RELAY_BITS[attr_id]
-            elif attr_id in self._SINGLE_PRESS_ONLY_BITS:
-                mask_attr_id = SonoffCluster.AttributeDefs.single_press_only_mask.id
-                bit = self._SINGLE_PRESS_ONLY_BITS[attr_id]
-
-            mask = self.endpoint.sonoff_cluster.get(mask_attr_id, 0)
-
-            if value:
-                mask |= bit
-            else:
-                mask &= ~bit
-
-        return await self.endpoint.sonoff_cluster.write_attributes({mask_attr_id: mask})
+    async def async_turn_on_off(self, state: bool) -> None:
+        """Update the relay bit without changing the other bits."""
+        mask = self._cluster.get(self._attribute_name)
+        mask = (mask | self._relay) if state else (mask & ~self._relay)
+        await self._cluster.write_attributes({self._attribute_name: mask})
+        self.maybe_emit_state_changed_event()
 
 
 class SonoffZBM5Device(CustomZigpyDevice):
     """Correct mains power capability for ZBM5 devices."""
-
-    node_desc: NodeDescriptor | None
 
     def __init__(self, *args, **kwargs):
         """Correct the node descriptor."""
@@ -261,7 +173,6 @@ zbm5 = (
     QuirkBuilder()
     .zigpy_device_class(SonoffZBM5Device)
     .replaces(SonoffCluster)
-    .adds(SonoffInputConfigCluster)
     .enum(
         SonoffCluster.AttributeDefs.work_mode.name,
         SonoffWorkMode,
@@ -286,13 +197,14 @@ def _configure_channels(
     builder: QuirkBuilder,
     channel_count: int,
     *,
-    multi_press_support: bool = False,
+    extended_action_support: bool = False,
 ) -> QuirkBuilder:
     """Configure channel devices, relay settings and button events."""
-    attributes = SonoffInputConfigCluster.AttributeDefs
+    attributes = SonoffCluster.AttributeDefs
 
     for channel in range(1, channel_count + 1):
         button = (BUTTON_1, BUTTON_2, BUTTON_3)[channel - 1]
+        relay = SonoffRelayMask(1 << (channel - 1))
 
         if channel_count > 1:
             child_device_id = str(channel)
@@ -322,9 +234,13 @@ def _configure_channels(
                     device_class=BinarySensorDeviceClass.OPENING,
                 )
             )
-            .switch(
-                getattr(attributes, f"relay_{channel}_detached").name,
-                SonoffInputConfigCluster.cluster_id,
+            .adds_entity(
+                SonoffRelayMaskSwitch,
+                endpoint_id=1,
+                cluster_id=SonoffCluster.cluster_id,
+                attribute_name=attributes.detach_relay_mask.name,
+                relay=relay,
+                unique_id_suffix=f"relay_{channel}_detached",
                 child_device_id=child_device_id,
                 translation_key="detach_relay",
                 fallback_name="Detach relay",
@@ -345,27 +261,31 @@ def _configure_channels(
             )
         ]
 
-        if multi_press_support:
+        if extended_action_support:
             if channel != 1:
                 builder.replaces(SonoffCluster, endpoint_id=channel)
 
-            builder.switch(
-                getattr(attributes, f"relay_{channel}_single_press_only").name,
-                SonoffInputConfigCluster.cluster_id,
+            builder.adds_entity(
+                SonoffRelayMaskSwitch,
+                endpoint_id=1,
+                cluster_id=SonoffCluster.cluster_id,
+                attribute_name=attributes.single_press_only_mask.name,
+                relay=relay,
+                unique_id_suffix=f"relay_{channel}_single_press_only",
                 child_device_id=child_device_id,
                 translation_key="single_press_only",
-                fallback_name="Single press only",
+                fallback_name="Single-press only",
             )
 
             triggers.update(
                 {
                     (DOUBLE_PRESS, button): {
-                        COMMAND: "double_press",
+                        COMMAND: COMMAND_DOUBLE,
                         CLUSTER_ID: SonoffCluster.cluster_id,
                         ENDPOINT_ID: channel,
                     },
                     (LONG_PRESS, button): {
-                        COMMAND: "long_press",
+                        COMMAND: COMMAND_HOLD,
                         CLUSTER_ID: SonoffCluster.cluster_id,
                         ENDPOINT_ID: channel,
                     },
@@ -406,7 +326,7 @@ for channel_count in (1, 2, 3):
         .applies_to("SONOFF", f"ZBM5-{channel_count}C-120")
     )
 
-    zbm5_multi_press = zbm5_single_press.clone(omit_man_model_data=False)
+    zbm5_extended_action = zbm5_single_press.clone(omit_man_model_data=False)
 
     (
         _configure_channels(zbm5_single_press, channel_count)
@@ -419,9 +339,9 @@ for channel_count in (1, 2, 3):
 
     (
         _configure_channels(
-            zbm5_multi_press,
+            zbm5_extended_action,
             channel_count,
-            multi_press_support=True,
+            extended_action_support=True,
         )
         .firmware_version_filter(
             min_version=MIN_FIRMWARE_VERSION,

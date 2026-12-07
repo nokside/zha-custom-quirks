@@ -118,23 +118,18 @@ class SonoffCluster(CustomCluster):
 class SonoffRelayMaskSwitch(ConfigurableAttributeSwitch):
     """Configuration switch for an individual relay bit."""
 
-    _server_cluster_config = {
-        SonoffCluster.cluster_id: ClusterConfig(
-            attributes={
-                SonoffCluster.AttributeDefs.detach_relay_mask: AttrConfig(
-                    read_on_startup=True
-                ),
-                SonoffCluster.AttributeDefs.single_press_only_mask: AttrConfig(
-                    read_on_startup=True
-                ),
-            },
-        ),
-    }
-
     def __init__(self, *args, relay: SonoffRelayMask, **kwargs) -> None:
         """Initialize the switch for a relay bit."""
         self._relay = relay
         super().__init__(*args, **kwargs)
+
+        self._server_cluster_config = {
+            SonoffCluster.cluster_id: ClusterConfig(
+                attributes={
+                    self._attribute_name: AttrConfig(read_on_startup=True),
+                },
+            ),
+        }
 
     @property
     def is_on(self) -> bool:

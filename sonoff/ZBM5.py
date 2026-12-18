@@ -164,10 +164,10 @@ class SonoffZBM5Device(CustomZigpyDevice):
             )
 
 
-zbm5 = (
+zbm5_base = (
     QuirkBuilder()
     .zigpy_device_class(SonoffZBM5Device)
-    .replaces(SonoffCluster)
+    .replace_cluster_occurrences(SonoffCluster)
     .enum(
         SonoffCluster.AttributeDefs.work_mode.name,
         SonoffWorkMode,
@@ -257,9 +257,6 @@ def _configure_channels(
         ]
 
         if extended_action_support:
-            if channel != 1:
-                builder.replaces(SonoffCluster, endpoint_id=channel)
-
             builder.adds_entity(
                 SonoffRelayMaskSwitch,
                 endpoint_id=1,
@@ -316,7 +313,7 @@ def _configure_channels(
 
 for channel_count in (1, 2, 3):
     zbm5_single_press = (
-        zbm5.clone()
+        zbm5_base.clone()
         .applies_to("SONOFF", f"ZBM5-{channel_count}C-80/86")
         .applies_to("SONOFF", f"ZBM5-{channel_count}C-120")
     )

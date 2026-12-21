@@ -90,19 +90,14 @@ class SonoffScheduleGroup(t.enum8):
     Schedule_3 = 0x02
 
 
-class SonoffTemperatureSensorSelect(t.enum8):
-    """Temperature source."""
+class SonoffTemperatureSensorStatus(t.enum8):
+    """Temperature sensor status."""
 
     Internal = 0x00
     External = 0x01
     External_offline = 0x02
-
-    @classmethod
-    def _missing_(cls, value):
-        """The device may report 0x03, which also represents the external temperature source."""
-        if value == 0x03:
-            return cls.External
-        return super()._missing_(value)
+    External_reconnected = 0x03
+    # Verify when the device reports the reconnected state.
 
 
 class SonoffTemporaryMode(t.enum8):
@@ -339,7 +334,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             return
         if isinstance(event, AttributeWrittenEvent) and event.status != foundation.Status.SUCCESS:
             return
-        self.endpoint.sonoff_trv_zbt_local.update_thermostat_linkage(event.value)
+        self.endpoint.sonoff_trv_zbt_linkage.update_thermostat_linkage(event.value)
 
     def handle_cluster_request(self, hdr, args, *, dst_addressing=None):
         """Handle Bluetooth pairing responses."""
@@ -405,6 +400,26 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
             manufacturer_code=None,
         )
 
+    _VALID_ATTRIBUTES = {AttributeDefs.bluetooth_pairing_status.id}
+    _DEFAULT_VALUES = {
+        AttributeDefs.boost_duration.id: 5,
+        AttributeDefs.timer_duration.id: 5,
+        AttributeDefs.timer_target_temperature.id: 3000,
+    }
+
+    # TODO: Apply duration and timer temperature changes to the active preset.
+    # Verify whether individual parameter writes restart the countdown.
+
+
+class SonoffTRVZBTLinkageCluster(LocalDataCluster):
+    """Local thermostat linkage settings."""
+
+    cluster_id = 0xFCFD
+    ep_attribute = "sonoff_trv_zbt_linkage"
+
+    class AttributeDefs(BaseAttributeDefs):
+        """Local thermostat linkage attributes."""
+
         remote_temperature_linkage = ZCLAttributeDef(
             id=0x0004,
             type=t.Bool,
@@ -418,11 +433,7 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
             manufacturer_code=None,
         )
 
-    _VALID_ATTRIBUTES = {AttributeDefs.bluetooth_pairing_status.id}
     _DEFAULT_VALUES = {
-        AttributeDefs.boost_duration.id: 5,
-        AttributeDefs.timer_duration.id: 5,
-        AttributeDefs.timer_target_temperature.id: 3000,
         AttributeDefs.remote_temperature_linkage.id: False,
         AttributeDefs.remote_setpoint_temperature.id: 2000,
     }
@@ -478,26 +489,31 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
         attributes: dict[str | int | ZCLAttributeDef, Any],
         **kwargs,
     ) -> list:
-        """Translate linkage settings into a write on the physical cluster."""
-        attributes = {self.find_attribute(attr).id: value for attr, value in attributes.items()}
-        results = await super().write_attributes(attributes, **kwargs)
-
-        # TODO: Apply duration and timer temperature changes to the active preset.
-        # Verify whether individual parameter writes restart the countdown.
-
+        """Write thermostat linkage settings."""
+        attributes = {
+            self.find_attribute(attr).id: value
+            for attr, value in attributes.items()
+        }
+    
         linkage_id = self.AttributeDefs.remote_temperature_linkage.id
         temperature_id = self.AttributeDefs.remote_setpoint_temperature.id
-        linkage = self.get(linkage_id)
-        temperature = self.get(temperature_id)
-
-        if linkage_id in attributes or (temperature_id in attributes and linkage):
+    
+        linkage = attributes.pop(linkage_id, None)
+        results = await super().write_attributes(attributes, **kwargs)
+    
+        if linkage is not None or (
+            temperature_id in attributes and self.get(linkage_id)
+        ):
             return await self.endpoint.sonoff_trv_zbt.write_attributes(
                 {
                     SonoffTRVZBTCluster.AttributeDefs.remote_attribute_linkage.id:
-                        self._encode_thermostat_linkage(linkage, temperature)
+                        self._encode_thermostat_linkage(
+                            True if linkage is None else linkage,
+                            self.get(temperature_id),
+                        )
                 }
             )
-
+    
         return results
 
 
@@ -667,6 +683,7 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
     QuirkBuilder("SONOFF", "TRV-ZBT")
     .replaces(SonoffTRVZBTCluster)
     .adds(SonoffTRVZBTLocalCluster)
+    .adds(SonoffTRVZBTLinkageCluster)
     .removes_entity(
         EntityFilter(entity_cls=MinHeatSetpointLimit, endpoint_id=1),
         EntityFilter(entity_cls=MaxHeatSetpointLimit, endpoint_id=1),
@@ -852,22 +869,32 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         translation_key="external_temperature_sensor_value",
         fallback_name="External temperature",
     )
+    .switch(
+        attribute_name="temperature_sensor_select",
+        cluster_id=SonoffTRVZBTCluster.cluster_id,
+        translation_key="external_temperature_sensor",
+        fallback_name="External temperature sensor",
+    )
     .enum(
         attribute_name="temperature_sensor_select",
-        enum_class=SonoffTemperatureSensorSelect,
+        enum_class=SonoffTemperatureSensorStatus,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        translation_key="temperature_sensor_select",
-        fallback_name="Temperature sensor",
+        entity_platform=EntityPlatform.SENSOR,
+        entity_type=EntityType.DIAGNOSTIC,
+        initially_disabled=True,
+        unique_id_suffix="temperature_sensor_status",
+        translation_key="temperature_sensor_status",
+        fallback_name="Temperature sensor status",
     )
     .switch(
         attribute_name="remote_temperature_linkage",
-        cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
+        cluster_id=SonoffTRVZBTLinkageCluster.cluster_id,
         translation_key="remote_temperature_linkage",
         fallback_name="Thermostat linkage",
     )
     .number(
         attribute_name="remote_setpoint_temperature",
-        cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
+        cluster_id=SonoffTRVZBTLinkageCluster.cluster_id,
         min_value=5,
         max_value=30,
         step=0.5,
@@ -914,7 +941,8 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         attribute_converter=lambda value: bool(value & 0x0004),
         device_class=BinarySensorDeviceClass.BATTERY,
-        unique_id_suffix="battery_low",
+        initially_disabled=True,
+        unique_id_suffix="low_battery",
         translation_key="battery_low",
         fallback_name="Battery low",
     )
@@ -951,7 +979,6 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         attribute_converter=decode_open_window,
         entity_type=EntityType.STANDARD,
         device_class=BinarySensorDeviceClass.WINDOW,
-        attribute_initialized_from_cache=False,
         translation_key="open_window_detected",
         fallback_name="Open window detected",
     )

@@ -31,6 +31,7 @@ from zhaquirks.builder import (
     NumberDeviceClass,
     QuirkBuilder,
     SensorDeviceClass,
+    SensorStateClass,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -77,7 +78,11 @@ class SonoffDeviceWorkMode(t.enum8):
 class SonoffOperationStatus(t.enum8):
     """Operation result."""
 
-    # Verify calibration status (0x6037) and Bluetooth pairing response (0x10) values on the device.
+    # TODO: Verify whether these represent the current status or the last operation
+    # result, and confirm the supported values before finalizing entity names.
+    # 0x6037: Check startup, during/after manual and automatic calibration, and reboot.
+    # 0x10: Check whether the response confirms the command or actual pairing,
+    # and whether further responses occur on timeout or disconnection.
     Success = 0x00
     Failed = 0x01
 
@@ -97,7 +102,9 @@ class SonoffTemperatureSensorStatus(t.enum8):
     External = 0x01
     External_offline = 0x02
     External_reconnected = 0x03
-    # Verify when the device reports the reconnected state.
+    # TODO: Verify when 0x03 is reported and whether 0x02 always coincides
+    # with fault_code bit 0x0020. If the switch and fault sensor cover all
+    # relevant states, remove the redundant diagnostic enum sensor.
 
 
 class SonoffTemporaryMode(t.enum8):
@@ -153,13 +160,13 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        idle_steps = ZCLAttributeDef(
+        valve_calibration_no_load_steps = ZCLAttributeDef(
             id=0x6003,
             type=t.uint16_t,
             access="r",
             manufacturer_code=None,
         )
-        closing_steps = ZCLAttributeDef(
+        valve_closing_steps = ZCLAttributeDef(
             id=0x6004,
             type=t.uint16_t,
             access="r",
@@ -183,13 +190,13 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="r",
             manufacturer_code=None,
         )
-        valve_opening_degree = ZCLAttributeDef(
+        heating_valve_position = ZCLAttributeDef(
             id=0x600B,
             type=t.uint8_t,
             access="rw",
             manufacturer_code=None,
         )
-        valve_closing_degree = ZCLAttributeDef(
+        idle_valve_position = ZCLAttributeDef(
             id=0x600C,
             type=t.uint8_t,
             access="rw",
@@ -244,7 +251,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        low_battery_valve_state = ZCLAttributeDef(
+        low_battery_valve_position = ZCLAttributeDef(
             id=0x601C,
             type=t.uint8_t,
             access="rw",
@@ -274,16 +281,22 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="r",
             manufacturer_code=None,
         )
-        motor_travel_calibration = ZCLAttributeDef(
+        valve_calibration = ZCLAttributeDef(
             id=0x6036,
             type=t.Bool,
             access="w",
             manufacturer_code=None,
         )
-        motor_travel_calibration_status = ZCLAttributeDef(
+        valve_calibration_status = ZCLAttributeDef(
             id=0x6037,
             type=t.uint8_t,
             access="r",
+            manufacturer_code=None,
+        )
+        valve_position = ZCLAttributeDef(
+            id=0x6040,
+            type=t.uint8_t,
+            access="rp",
             manufacturer_code=None,
         )
 
@@ -376,27 +389,23 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
         bluetooth_pairing_status = ZCLAttributeDef(
             id=0x0000,
             type=SonoffOperationStatus,
-            access="r",
             manufacturer_code=None,
         )
 
         boost_duration = ZCLAttributeDef(
             id=0x0001,
             type=t.uint16_t,
-            access="rw",
             manufacturer_code=None,
         )
 
         timer_duration = ZCLAttributeDef(
             id=0x0002,
             type=t.uint16_t,
-            access="rw",
             manufacturer_code=None,
         )
         timer_target_temperature = ZCLAttributeDef(
             id=0x0003,
             type=t.int16s,
-            access="rw",
             manufacturer_code=None,
         )
 
@@ -423,13 +432,11 @@ class SonoffTRVZBTLinkageCluster(LocalDataCluster):
         remote_temperature_linkage = ZCLAttributeDef(
             id=0x0004,
             type=t.Bool,
-            access="rw",
             manufacturer_code=None,
         )
         remote_setpoint_temperature = ZCLAttributeDef(
             id=0x0005,
             type=t.int16s,
-            access="rw",
             manufacturer_code=None,
         )
 
@@ -446,75 +453,66 @@ class SonoffTRVZBTLinkageCluster(LocalDataCluster):
         return Array(type=0x20, value=t.LVList[t.uint8_t, t.uint16_t](payload))
 
     @staticmethod
-    def _decode_thermostat_linkage(value: Array) -> tuple[bool, int] | None:
-        """Decode thermostat linkage status and raw target temperature."""
+    def _decode_thermostat_linkage(value: Array) -> bool | None:
+        """Decode thermostat linkage status."""
         if value is None:
             return None
         data = bytes(value.value)
         if len(data) < 3:
             return None
-        offset = 3
-        for _ in range(data[0]):
-            if offset + 2 > len(data):
-                return None
-            item_type, length = data[offset : offset + 2]
-            offset += 2
-            end = offset + length
-            if end > len(data):
-                return None
-            if item_type == 0x02 and length == 3:
-                status = data[offset]
-                if status not in (0x00, 0x01, 0x02, 0x03):
-                    return None
-                temperature = int.from_bytes(data[offset + 1 : end], "little", signed=True)
-                return status in (0x01, 0x03), temperature
-            offset = end
+
+        count, rest = data[0], data[3:]
+        try:
+            for _ in range(count):
+                item_type, rest = t.uint8_t.deserialize(rest)
+                payload, rest = t.LVBytes.deserialize(rest)
+                if item_type == 0x02 and len(payload) == 3:
+                    status = payload[0]
+                    return bool(status & 0x01) if status < 4 else None
+        except ValueError:
+            return None
         return None
 
     def update_thermostat_linkage(self, value: Array) -> None:
-        """Update local thermostat linkage settings."""
-        value = self._decode_thermostat_linkage(value)
-        if value is None:
-            return
-
-        linkage, temperature = value
-        self.update_attribute(self.AttributeDefs.remote_temperature_linkage.id, linkage)
-        # Verify reported setpoint values on the device.
-        self.update_attribute(
-            self.AttributeDefs.remote_setpoint_temperature.id, temperature
-        )
+        """Update the thermostat linkage state."""
+        linkage = self._decode_thermostat_linkage(value)
+        if linkage is not None:
+            self.update_attribute(
+                self.AttributeDefs.remote_temperature_linkage.id, linkage
+            )
 
     async def write_attributes(
         self,
         attributes: dict[str | int | ZCLAttributeDef, Any],
         **kwargs,
-    ) -> list:
-        """Write thermostat linkage settings."""
+    ) -> list[list[foundation.WriteAttributesStatusRecord]]:
+        """Translate linkage settings into a write on the physical cluster."""
         attributes = {
             self.find_attribute(attr).id: value
             for attr, value in attributes.items()
         }
-    
+
         linkage_id = self.AttributeDefs.remote_temperature_linkage.id
         temperature_id = self.AttributeDefs.remote_setpoint_temperature.id
-    
         linkage = attributes.pop(linkage_id, None)
+
         results = await super().write_attributes(attributes, **kwargs)
-    
-        if linkage is not None or (
-            temperature_id in attributes and self.get(linkage_id)
-        ):
-            return await self.endpoint.sonoff_trv_zbt.write_attributes(
-                {
-                    SonoffTRVZBTCluster.AttributeDefs.remote_attribute_linkage.id:
-                        self._encode_thermostat_linkage(
-                            True if linkage is None else linkage,
-                            self.get(temperature_id),
-                        )
-                }
-            )
-    
-        return results
+
+        if linkage is None:
+            linkage = self.get(linkage_id)
+            if not linkage:
+                return results
+
+        return await self.endpoint.sonoff_trv_zbt.write_attributes(
+            {
+                SonoffTRVZBTCluster.AttributeDefs.remote_attribute_linkage.id: (
+                    self._encode_thermostat_linkage(
+                        linkage,
+                        self.get(temperature_id),
+                    )
+                )
+            }
+        )
 
 
 class TRVZBTThermostat(ZHAThermostat):
@@ -679,7 +677,7 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
     _attr_native_step = 0.2
 
 
-(
+trvzbt_base = (
     QuirkBuilder("SONOFF", "TRV-ZBT")
     .replaces(SonoffTRVZBTCluster)
     .adds(SonoffTRVZBTLocalCluster)
@@ -732,22 +730,22 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         fallback_name="Frost protection temperature",
     )
     .sensor(
-        attribute_name="idle_steps",
+        attribute_name="valve_calibration_no_load_steps",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_type=EntityType.DIAGNOSTIC,
         initially_disabled=True,
         suggested_display_precision=0,
-        translation_key="idle_steps",
-        fallback_name="Idle steps",
+        translation_key="valve_calibration_no_load_steps",
+        fallback_name="Valve calibration no-load steps",
     )
     .sensor(
-        attribute_name="closing_steps",
+        attribute_name="valve_closing_steps",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_type=EntityType.DIAGNOSTIC,
         initially_disabled=True,
         suggested_display_precision=0,
-        translation_key="closing_steps",
-        fallback_name="Closing steps",
+        translation_key="valve_closing_steps",
+        fallback_name="Valve closing steps",
     )
     .sensor(
         attribute_name="valve_opening_limit_voltage",
@@ -783,23 +781,23 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         fallback_name="Valve motor running voltage",
     )
     .number(
-        attribute_name="valve_opening_degree",
+        attribute_name="heating_valve_position",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         min_value=0,
         max_value=100,
         step=1,
         unit=PERCENTAGE,
-        translation_key="valve_opening_degree",
+        translation_key="heating_valve_position",
         fallback_name="Heating valve position",
     )
     .number(
-        attribute_name="valve_closing_degree",
+        attribute_name="idle_valve_position",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         min_value=0,
         max_value=100,
         step=1,
         unit=PERCENTAGE,
-        translation_key="valve_closing_degree",
+        translation_key="idle_valve_position",
         fallback_name="Idle valve position",
     )
     .number(
@@ -823,11 +821,11 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         fallback_name="Smart temperature control",
     )
     .enum(
-        attribute_name="low_battery_valve_state",
+        attribute_name="low_battery_valve_position",
         enum_class=SonoffLowBatteryValveState,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        translation_key="low_battery_valve_state",
-        fallback_name="Low battery valve state",
+        translation_key="low_battery_valve_position",
+        fallback_name="Low battery valve position",
     )
     .sensor(
         attribute_name="heat_percentage_hour",
@@ -848,13 +846,13 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         fallback_name="Device work mode",
     )
     .enum(
-        attribute_name="motor_travel_calibration_status",
+        attribute_name="valve_calibration_status",
         enum_class=SonoffOperationStatus,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_platform=EntityPlatform.SENSOR,
         entity_type=EntityType.DIAGNOSTIC,
-        translation_key="motor_travel_calibration_status",
-        fallback_name="Calibration status",
+        translation_key="valve_calibration_status",
+        fallback_name="Valve calibration status",
     )
     .number(
         attribute_name="external_temperature_sensor_value",
@@ -912,7 +910,7 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         fallback_name="Active schedule group",
     )
     .write_attr_button(
-        attribute_name="motor_travel_calibration",
+        attribute_name="valve_calibration",
         attribute_value=0x01,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         translation_key="calibrate_valve",
@@ -1053,6 +1051,29 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
         entity_type=EntityType.DIAGNOSTIC,
         translation_key="bluetooth_pairing_status",
         fallback_name="Bluetooth pairing status",
+    )
+)
+
+(
+    trvzbt_base.clone(omit_man_model_data=False)
+    .firmware_version_filter(max_version=0x00001106)
+    .add_to_registry()
+)
+
+(
+    trvzbt_base
+    .firmware_version_filter(min_version=0x00001106, allow_missing=False)
+    .sensor(
+        attribute_name="valve_position",
+        cluster_id=SonoffTRVZBTCluster.cluster_id,
+        entity_type=EntityType.DIAGNOSTIC,
+        state_class=SensorStateClass.MEASUREMENT,
+        suggested_display_precision=0,
+        unit=PERCENTAGE,
+        # TODO: Verify when 0xFF or values above 100 are reported and whether
+        # they should be ignored before caching to preserve the last valid position.
+        translation_key="valve_position",
+        fallback_name="Valve position",
     )
     .add_to_registry()
 )

@@ -1056,12 +1056,12 @@ trvzbt_base = (
 
 (
     trvzbt_base.clone(omit_man_model_data=False)
-    .firmware_version_filter(max_version=0x00001106)
+    .firmware_version_filter(max_version=0x00001106, allow_missing=True)
     .add_to_registry()
 )
 
 (
-    trvzbt_base
+    trvzbt_base.clone(omit_man_model_data=False)
     .firmware_version_filter(min_version=0x00001106, allow_missing=False)
     .sensor(
         attribute_name="valve_position",

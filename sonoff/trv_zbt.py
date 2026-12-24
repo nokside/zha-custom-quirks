@@ -1,7 +1,8 @@
 """SONOFF TRV-ZBT thermostatic radiator valve."""
 # TODO: Implement schedule group editing in a dedicated child device.
 from typing import Any
-from zha.application.platforms.button import WriteAttributeButton
+from zha.application.platforms.button import IdentifyButton, WriteAttributeButton
+
 from zha.application.helpers import write_attributes_safe
 from zha.application.platforms.climate import Thermostat as ZHAThermostat
 from zha.application.platforms.climate.const import ClimateEntityFeature, HVACMode, Preset, ZCL_TEMP
@@ -23,6 +24,7 @@ from zigpy.zcl.clusters.hvac import SystemMode, Thermostat
 from zigpy.zcl.foundation import Array, BaseAttributeDefs, BaseCommandDefs, ZCLAttributeDef, ZCLCommandDef
 
 from zhaquirks import LocalDataCluster
+from zhaquirks.builder.metadata import EntityFilter
 from zhaquirks.builder import (
     PERCENTAGE,
     BinarySensorDeviceClass,
@@ -303,7 +305,6 @@ class SonoffTRVZBTCluster(CustomCluster):
                 "action": t.uint8_t,
                 "event_type": t.uint8_t,
             },
-            direction=foundation.Direction.Client_to_Server,
             manufacturer_code=None,
         )
 
@@ -313,7 +314,6 @@ class SonoffTRVZBTCluster(CustomCluster):
         bluetooth_pairing_response = ZCLCommandDef(
             id=0x10,
             schema={"prefix": t.uint8_t, "status": t.uint8_t},
-            direction=foundation.Direction.Server_to_Client,
             manufacturer_code=None,
         )
 
@@ -714,6 +714,8 @@ trvzbt_base = (
     .adds(SonoffTRVZBTLocalCluster)
     .adds(SonoffTRVZBTExternalSetpointCluster)
     .removes(OnOff.cluster_id)
+    # The Identify command has no visible effect on the device.
+    .removes_entity(EntityFilter(entity_cls=IdentifyButton))
     .replaces_entity(
         ZHAThermostat,
         TRVZBTThermostat,

@@ -1,5 +1,7 @@
 """SONOFF TRV-ZBT thermostatic radiator valve."""
-# TODO: Implement schedule group editing in a dedicated child device.
+
+import asyncio
+from enum import IntEnum
 from typing import Any
 from zha.application.platforms.button import IdentifyButton, WriteAttributeButton
 
@@ -7,9 +9,13 @@ from zha.application.helpers import write_attributes_safe
 from zha.application.platforms.climate import Thermostat as ZHAThermostat
 from zha.application.platforms.climate.const import ClimateEntityFeature, HVACMode, Preset, ZCL_TEMP
 from zha.application.platforms.number import (
+    NumberConfigurationEntity,
+    NumberMode,
     ThermostatLocalTempCalibration,
     ZCLTemperatureEntity,
 )
+from zha.application.platforms.select import ZCLEnumSelectEntity
+from zha.exceptions import ZHAException
 
 import zigpy.types as t
 from zigpy.zcl import (
@@ -86,6 +92,38 @@ class SonoffScheduleGroup(t.enum8):
     _1 = 0x00
     _2 = 0x01
     _3 = 0x02
+
+
+class SonoffScheduleDay(t.enum8):
+    """Weekly schedule day."""
+
+    Monday = 0x02
+    Tuesday = 0x04
+    Wednesday = 0x08
+    Thursday = 0x10
+    Friday = 0x20
+    Saturday = 0x40
+    Sunday = 0x01
+
+
+SonoffScheduleCopyTo = IntEnum(
+    "SonoffScheduleCopyTo",
+    {
+        "All_days": 0x7F,
+        "Weekdays": 0x3E,
+        "Weekend": 0x41,
+        **SonoffScheduleDay.__members__,
+    },
+)
+
+
+SonoffScheduleTime = IntEnum(
+    "SonoffScheduleTime",
+    {
+        "Not_set": 0xFFFF,
+        **{f"{hour:02d}:00": hour * 60 for hour in range(24)},
+    },
+)
 
 
 class SonoffTemperatureSensorStatus(t.enum8):
@@ -258,7 +296,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        remote_attribute_linkage = ZCLAttributeDef(
+        external_setpoint = ZCLAttributeDef(
             id=0x601E,
             type=Array,
             access="rw",
@@ -298,6 +336,12 @@ class SonoffTRVZBTCluster(CustomCluster):
     class ServerCommandDefs(BaseCommandDefs):
         """Commands sent to the device."""
 
+        schedule_group = ZCLCommandDef(
+            id=0x13,
+            schema={"data": t.Bytes},
+            manufacturer_code=None,
+        )
+
         bluetooth_pairing = ZCLCommandDef(
             id=0x10,
             schema={
@@ -311,6 +355,12 @@ class SonoffTRVZBTCluster(CustomCluster):
     class ClientCommandDefs(BaseCommandDefs):
         """Commands received from the device."""
 
+        schedule_group_response = ZCLCommandDef(
+            id=0x13,
+            schema={"data": t.Bytes},
+            manufacturer_code=None,
+        )
+
         bluetooth_pairing_response = ZCLCommandDef(
             id=0x10,
             schema={"prefix": t.uint8_t, "status": t.uint8_t},
@@ -318,7 +368,7 @@ class SonoffTRVZBTCluster(CustomCluster):
         )
 
     def __init__(self, *args, **kwargs) -> None:
-        """Listen for thermostat linkage attribute changes."""
+        """Listen for external setpoint attribute changes."""
         super().__init__(*args, **kwargs)
         for event_type in (
             AttributeReadEvent,
@@ -336,14 +386,14 @@ class SonoffTRVZBTCluster(CustomCluster):
         | AttributeWrittenEvent,
     ) -> None:
         """Synchronize external setpoint control from the device."""
-        if event.attribute_id != self.AttributeDefs.remote_attribute_linkage.id:
+        if event.attribute_id != self.AttributeDefs.external_setpoint.id:
             return
         if isinstance(event, AttributeWrittenEvent) and event.status != foundation.Status.SUCCESS:
             return
         self.endpoint.sonoff_trv_zbt_external_setpoint.update_external_setpoint_control(event.value)
 
     def handle_cluster_request(self, hdr, args, *, dst_addressing=None):
-        """Handle Bluetooth pairing responses."""
+        """Handle Bluetooth pairing and weekly schedule responses."""
         if (
             hdr.direction == foundation.Direction.Server_to_Client
             and hdr.command_id == self.ClientCommandDefs.bluetooth_pairing_response.id
@@ -355,29 +405,43 @@ class SonoffTRVZBTCluster(CustomCluster):
                 if args.status == 0x00
                 else SonoffOperationStatus.Failed,
             )
+        elif (
+            hdr.direction == foundation.Direction.Server_to_Client
+            and hdr.command_id == self.ClientCommandDefs.schedule_group_response.id
+        ):
+            self.endpoint.sonoff_trv_zbt_schedule.handle_schedule_response(args.data)
+
         super().handle_cluster_request(hdr, args, dst_addressing=dst_addressing)
 
 
     async def apply_custom_configuration(self, *args, **kwargs) -> None:
-        """Read attributes used by climate presets and external setpoint entities."""
+        """Read initial device settings and active schedule."""
         try:
             await self.read_attributes(
                 [
                     self.AttributeDefs.temporary_mode.id,
-                    self.AttributeDefs.remote_attribute_linkage.id,
+                    self.AttributeDefs.external_setpoint.id,
+                    self.AttributeDefs.active_schedule_group.id,
                 ]
             )
+
+            group = self.get("active_schedule_group")
+            if group is not None:
+                await self.endpoint.sonoff_trv_zbt_schedule.write_attributes(
+                    {"group_to_edit": group}
+                )
+
         except Exception as exc:  # noqa: BLE001
-            self.debug("Failed to read attributes: %s", exc, exc_info=True)
+            self.debug("Failed to configure device: %s", exc, exc_info=True)
 
 class SonoffTRVZBTLocalCluster(LocalDataCluster):
-    """Local command results and settings."""
+    """Command results and settings."""
 
     cluster_id = 0xFCFE
     ep_attribute = "sonoff_trv_zbt_local"
 
     class AttributeDefs(BaseAttributeDefs):
-        """Local attributes."""
+        """Attribute definitions."""
 
         bluetooth_pairing_command_result = ZCLAttributeDef(
             id=0x0000,
@@ -410,14 +474,258 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
     }
 
 
+class SonoffTRVZBTScheduleCluster(LocalDataCluster):
+    """Weekly schedules."""
+
+    cluster_id = 0xFCFC
+    ep_attribute = "sonoff_trv_zbt_schedule"
+
+    class AttributeDefs(BaseAttributeDefs):
+        """Attribute definitions."""
+
+        group_to_edit = ZCLAttributeDef(
+            id=0x0000, type=SonoffScheduleGroup, manufacturer_code=None
+        )
+        day_to_edit = ZCLAttributeDef(
+            id=0x0001, type=SonoffScheduleDay, manufacturer_code=None
+        )
+        schedule_monday = ZCLAttributeDef(
+            id=0x0010, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_tuesday = ZCLAttributeDef(
+            id=0x0011, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_wednesday = ZCLAttributeDef(
+            id=0x0012, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_thursday = ZCLAttributeDef(
+            id=0x0013, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_friday = ZCLAttributeDef(
+            id=0x0014, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_saturday = ZCLAttributeDef(
+            id=0x0015, type=t.CharacterString, manufacturer_code=None
+        )
+        schedule_sunday = ZCLAttributeDef(
+            id=0x0016, type=t.CharacterString, manufacturer_code=None
+        )
+
+    _VALID_ATTRIBUTES = {
+        AttributeDefs.group_to_edit.id,
+        AttributeDefs.schedule_monday.id,
+        AttributeDefs.schedule_tuesday.id,
+        AttributeDefs.schedule_wednesday.id,
+        AttributeDefs.schedule_thursday.id,
+        AttributeDefs.schedule_friday.id,
+        AttributeDefs.schedule_saturday.id,
+        AttributeDefs.schedule_sunday.id,
+    }
+
+    _DEFAULT_VALUES = {
+        AttributeDefs.day_to_edit.id: SonoffScheduleDay.Monday,
+    }
+
+    def __init__(self, *args, **kwargs) -> None:
+        """Init."""
+        super().__init__(*args, **kwargs)
+        self._schedule_lock = asyncio.Lock()
+
+    @property
+    def schedule_name(self) -> str:
+        """Return the schedule name for the selected day."""
+        return f"schedule_{SonoffScheduleDay(self.get('day_to_edit')).name.lower()}"
+
+    def get_period(self, period: int) -> tuple[str | None, float | None] | None:
+        """Return the selected day's period."""
+        schedule = self.get(self.schedule_name)
+        if schedule is None:
+            return None
+
+        periods = schedule.split()
+        if period > len(periods):
+            return None
+
+        time, temperature = periods[period - 1].split("/")
+        return (
+            time or None,
+            float(temperature) if temperature else None,
+        )
+
+    async def set_period(
+        self,
+        period: int,
+        *,
+        new_time: str | None = None,
+        new_temperature: float | None = None,
+    ) -> None:
+        """Update the period and send complete daily schedules."""
+        async with self._schedule_lock:
+            attribute = self.find_attribute(self.schedule_name)
+            schedule = self.get(attribute.name)
+            if schedule is None:
+                raise ZHAException("Schedule has not been loaded")
+
+            periods = schedule.split()
+            periods.extend(["/"] * (period - len(periods)))
+            time, temperature = periods[period - 1].split("/")
+
+            if period != 1 and new_time == "Not set":
+                complete = bool(time and temperature)
+                time, temperature = "", ""
+            else:
+                time = "00:00" if period == 1 else new_time or time
+                if new_temperature is not None:
+                    temperature = f"{new_temperature:g}"
+                complete = bool(time and temperature)
+
+            periods[period - 1] = f"{time}/{temperature}"
+            if complete:
+                await self._write_schedule(self.get("day_to_edit"), periods)
+
+            self.update_attribute(attribute.id, " ".join(periods))
+
+    async def clear_periods(self) -> None:
+        """Clear all periods except the first."""
+        async with self._schedule_lock:
+            attribute = self.find_attribute(self.schedule_name)
+            schedule = self.get(attribute.name)
+            if schedule is None:
+                raise ZHAException("Schedule has not been loaded")
+
+            schedule = await self._write_schedule(
+                self.get("day_to_edit"), schedule.split()[:1]
+            )
+
+            self.update_attribute(attribute.id, schedule)
+
+    async def copy_periods(self, day_mask: int) -> None:
+        """Copy the selected schedule to other days."""
+        async with self._schedule_lock:
+            day_mask &= ~self.get("day_to_edit")
+            if not day_mask:
+                return
+
+            schedule = self.get(self.schedule_name)
+            if schedule is None:
+                raise ZHAException("Schedule has not been loaded")
+
+            schedule = await self._write_schedule(day_mask, schedule.split())
+
+            for day in SonoffScheduleDay:
+                if day_mask & day:
+                    self.update_attribute(
+                        self.find_attribute(f"schedule_{day.name.lower()}").id,
+                        schedule,
+                    )
+
+    def handle_schedule_response(self, data: bytes) -> None:
+        """Cache the received schedule for its days."""
+        if (
+            len(data) < 6
+            or data[:2] != b"\x01\x00"
+            or data[2] != self.get("group_to_edit")
+        ):
+            return
+
+        period_count, day_mask, setpoint_mask = data[3:6]
+
+        if not setpoint_mask & 0x01:
+            return
+
+        periods = []
+        payload = data[6:]
+
+        for _ in range(period_count):
+            minutes, payload = t.uint16_t.deserialize(payload)
+            temperature, payload = t.int16s.deserialize(payload)
+
+            if setpoint_mask & 0x02:
+                _, payload = t.int16s.deserialize(payload)
+
+            periods.append(
+                f"{minutes // 60:02d}:{minutes % 60:02d}/{temperature / 100:g}"
+            )
+
+        schedule = " ".join(sorted(set(periods)))
+
+        for day in SonoffScheduleDay:
+            if day_mask & day:
+                self.update_attribute(
+                    self.find_attribute(f"schedule_{day.name.lower()}").id,
+                    schedule,
+                )
+
+    async def _write_schedule(self, day_mask: int, periods: list[str]) -> str:
+        """Write complete periods to the selected days."""
+        sorted_periods = sorted(
+            (time, temperature)
+            for time, temperature in (entry.split("/") for entry in periods)
+            if time and temperature
+        )
+
+        if not sorted_periods or sorted_periods[0][0] != "00:00":
+            raise ZHAException("The first period must start at 00:00")
+
+        payload = bytes((
+            0x01,
+            0x01,
+            self.get("group_to_edit"),
+            len(sorted_periods),
+            day_mask,
+            0x01,
+        ))
+
+        for time, temperature in sorted_periods:
+            hours, minutes = map(int, time.split(":"))
+            payload += t.uint16_t(hours * 60 + minutes).serialize()
+            payload += t.int16s(round(float(temperature) * 100)).serialize()
+
+        response = await self.endpoint.sonoff_trv_zbt.schedule_group(
+            payload,
+            expect_reply=True,
+            disable_default_response=True,
+        )
+
+        if getattr(response, "data", None) != payload[:3] + b"\x00":
+            raise ZHAException("Schedule write failed")
+
+        return " ".join(
+            f"{time}/{temperature}" for time, temperature in sorted_periods
+        )
+
+    async def write_attributes(self, attributes, **kwargs):
+        """Write editor attributes and load the selected group."""
+        async with self._schedule_lock:
+            load_group = (
+                "group_to_edit" in attributes
+                or self.AttributeDefs.group_to_edit.id in attributes
+            )
+
+            if load_group:
+                for attr_id in self._VALID_ATTRIBUTES - {self.AttributeDefs.group_to_edit.id}:
+                    self.update_attribute(attr_id, None)
+
+            result = await super().write_attributes(attributes, **kwargs)
+
+            if load_group:
+                await self.endpoint.sonoff_trv_zbt.schedule_group(
+                    bytes((0x01, 0x00, self.get("group_to_edit"))),
+                    expect_reply=False,
+                    disable_default_response=True,
+                )
+
+            return result
+
+
 class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
-    """Local external setpoint settings."""
+    """External setpoint settings."""
 
     cluster_id = 0xFCFD
     ep_attribute = "sonoff_trv_zbt_external_setpoint"
 
     class AttributeDefs(BaseAttributeDefs):
-        """Local external setpoint attributes."""
+        """Attribute definitions."""
 
         external_setpoint_control = ZCLAttributeDef(
             id=0x0004,
@@ -436,26 +744,26 @@ class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
     }
 
     @staticmethod
-    def _encode_thermostat_linkage(linkage: bool, temperature: int) -> Array:
-        """Encode thermostat linkage status and raw target temperature."""
-        payload = [0x01, 0x01, 0x00, 0x02, 0x03, int(linkage)]
+    def _encode_external_setpoint(enabled: bool, temperature: int) -> Array:
+        """Encode external setpoint control and target temperature."""
+        payload = [0x01, 0x01, 0x00, 0x02, 0x03, int(enabled)]
         payload.extend(t.int16s(temperature).serialize())
         return Array(type=0x20, value=t.LVList[t.uint8_t, t.uint16_t](payload))
 
     @staticmethod
-    def _decode_thermostat_linkage(value: Array) -> bool | None:
-        """Decode thermostat linkage status."""
+    def _decode_external_setpoint_control(value: Array) -> bool | None:
+        """Decode external setpoint control state."""
         if value is None:
             return None
         data = bytes(value.value)
         if len(data) < 3:
             return None
 
-        count, rest = data[0], data[3:]
+        item_count, remaining_data = data[0], data[3:]
         try:
-            for _ in range(count):
-                item_type, rest = t.uint8_t.deserialize(rest)
-                payload, rest = t.LVBytes.deserialize(rest)
+            for _ in range(item_count):
+                item_type, remaining_data = t.uint8_t.deserialize(remaining_data)
+                payload, remaining_data = t.LVBytes.deserialize(remaining_data)
                 if item_type == 0x02 and len(payload) == 3:
                     status = payload[0]
                     return bool(status & 0x01) if status < 4 else None
@@ -465,10 +773,10 @@ class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
 
     def update_external_setpoint_control(self, value: Array) -> None:
         """Update the external setpoint control state."""
-        linkage = self._decode_thermostat_linkage(value)
-        if linkage is not None:
+        enabled = self._decode_external_setpoint_control(value)
+        if enabled is not None:
             self.update_attribute(
-                self.AttributeDefs.external_setpoint_control.id, linkage
+                self.AttributeDefs.external_setpoint_control.id, enabled
             )
 
     async def write_attributes(
@@ -476,28 +784,28 @@ class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
         attributes: dict[str | int | ZCLAttributeDef, Any],
         **kwargs,
     ) -> list[list[foundation.WriteAttributesStatusRecord]]:
-        """Translate linkage settings into a write on the physical cluster."""
+        """Translate external setpoint settings into a physical cluster write."""
         attributes = {
             self.find_attribute(attr).id: value
             for attr, value in attributes.items()
         }
 
-        linkage_id = self.AttributeDefs.external_setpoint_control.id
+        control_id = self.AttributeDefs.external_setpoint_control.id
         temperature_id = self.AttributeDefs.external_setpoint_temperature.id
-        linkage = attributes.pop(linkage_id, None)
+        enabled = attributes.pop(control_id, None)
 
         results = await super().write_attributes(attributes, **kwargs)
 
-        if linkage is None:
-            linkage = self.get(linkage_id)
-            if not linkage:
+        if enabled is None:
+            enabled = self.get(control_id)
+            if not enabled:
                 return results
 
         return await self.endpoint.sonoff_trv_zbt.write_attributes(
             {
-                SonoffTRVZBTCluster.AttributeDefs.remote_attribute_linkage.id: (
-                    self._encode_thermostat_linkage(
-                        linkage,
+                SonoffTRVZBTCluster.AttributeDefs.external_setpoint.id: (
+                    self._encode_external_setpoint(
+                        enabled,
                         self.get(temperature_id),
                     )
                 )
@@ -506,7 +814,7 @@ class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
 
 
 class TRVZBTThermostat(ZHAThermostat):
-    """TRV-ZBT climate with scheduled heating and a single setpoint."""
+    """Thermostat."""
 
     SYSTEM_TO_HVAC = {
         SystemMode.Off: HVACMode.OFF,
@@ -546,6 +854,13 @@ class TRVZBTThermostat(ZHAThermostat):
     def hvac_mode(self) -> HVACMode | None:
         """Return HVAC operation mode."""
         return self.SYSTEM_TO_HVAC.get(self._system_mode)
+
+    @property
+    def system_mode_string(self) -> str | None:
+        """Return a formatted system mode string."""
+        if self.hvac_mode is None:
+            return None
+        return f"[{self._system_mode}]/{self.hvac_mode}"
 
     @property
     def hvac_modes(self) -> list[HVACMode]:
@@ -708,11 +1023,206 @@ class TRVZBTTimerSetpointTemperature(ZCLTemperatureEntity):
             )
 
 
+class SonoffScheduleStartTime(ZCLEnumSelectEntity):
+    """Schedule period start time."""
+
+    _enum = SonoffScheduleTime
+
+    def __init__(self, *args: Any, period: int, **kwargs: Any) -> None:
+        """Initialize the schedule period entity."""
+        self._period = period
+        super().__init__(*args, **kwargs)
+
+    @property
+    def options(self) -> list[str]:
+        """Return the available start times."""
+        if self._period == 1:
+            return ["00:00"]
+
+        lower, upper = "00:00", "24:00"
+
+        for period in range(2, 13):
+            if period == self._period:
+                continue
+
+            entry = self._cluster.get_period(period)
+            if entry is None or entry[0] is None:
+                continue
+
+            if period < self._period:
+                lower = max(lower, entry[0])
+            else:
+                upper = min(upper, entry[0])
+
+        options = {
+            option for option in super().options
+            if lower < option < upper
+        }
+
+        if (current := self.current_option) not in (None, "Not set"):
+            options.add(current)
+
+        return ["Not set", *sorted(options)]
+
+    @property
+    def _attribute_name(self) -> str:
+        return self._cluster.schedule_name
+
+    @property
+    def current_option(self) -> str | None:
+        """Return the period start time."""
+        if self._cluster.get(self._attribute_name) is None:
+            return None
+        period = self._cluster.get_period(self._period)
+        return "Not set" if period is None or period[0] is None else period[0]
+
+    async def async_select_option(self, option: str) -> None:
+        """Set the period start time."""
+        await self._cluster.set_period(self._period, new_time=option)
+
+    def handle_attribute_updated(
+        self,
+        event: AttributeReadEvent
+        | AttributeReportedEvent
+        | AttributeUpdatedEvent
+        | AttributeWrittenEvent,
+    ) -> None:
+        """Handle schedule changes."""
+        if event.attribute_name in ("group_to_edit", "day_to_edit", self._attribute_name):
+            self.maybe_emit_state_changed_event()
+
+
+class SonoffScheduleTemperature(NumberConfigurationEntity):
+    """Schedule period temperature."""
+
+    _attr_native_min_value = 5
+    _attr_native_max_value = 30
+    _attr_native_step = 0.5
+    _attr_mode = NumberMode.SLIDER
+    _attr_device_class = NumberDeviceClass.TEMPERATURE
+    _attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
+
+    def __init__(self, *args: Any, period: int, **kwargs: Any) -> None:
+        """Initialize the schedule period entity."""
+        self._period = period
+        super().__init__(*args, **kwargs)
+
+    @property
+    def _attribute_name(self) -> str:
+        return self._cluster.schedule_name
+
+    @property
+    def native_value(self) -> float | None:
+        """Return the period temperature."""
+        period = self._cluster.get_period(self._period)
+        return None if period is None else period[1]
+
+    async def async_set_native_value(self, value: float) -> None:
+        """Set the period temperature."""
+        await self._cluster.set_period(self._period, new_temperature=value)
+
+    def handle_attribute_updated(
+        self,
+        event: AttributeReadEvent
+        | AttributeReportedEvent
+        | AttributeUpdatedEvent
+        | AttributeWrittenEvent,
+    ) -> None:
+        """Handle schedule changes."""
+        if event.attribute_name in ("group_to_edit", "day_to_edit", self._attribute_name):
+            self.maybe_emit_state_changed_event()
+
+
+class SonoffScheduleCopyToSelect(ZCLEnumSelectEntity):
+    """Copy the selected day's schedule."""
+
+    _attribute_name = SonoffTRVZBTScheduleCluster.AttributeDefs.day_to_edit.name
+    _enum = SonoffScheduleCopyTo
+
+    @property
+    def options(self) -> list[str]:
+        """Return available copy destinations."""
+        day = SonoffScheduleDay(self._cluster.get("day_to_edit")).name
+        return [" ", *(option for option in super().options if option != day)]
+
+    @property
+    def current_option(self) -> str:
+        """Return an empty selection."""
+        return " "
+
+    async def async_select_option(self, option: str) -> None:
+        """Copy the schedule to the selected days."""
+        if option == " ":
+            return
+
+        await self._cluster.copy_periods(
+            self._enum[option.replace(" ", "_")]
+        )
+
+    def handle_attribute_updated(
+        self,
+        event: AttributeReadEvent
+        | AttributeReportedEvent
+        | AttributeUpdatedEvent
+        | AttributeWrittenEvent,
+    ) -> None:
+        """Update copy destinations."""
+        if event.attribute_name == self._attribute_name:
+            self.maybe_emit_state_changed_event()
+
+
 trvzbt_base = (
     QuirkBuilder("SONOFF", "TRV-ZBT")
     .replaces(SonoffTRVZBTCluster)
     .adds(SonoffTRVZBTLocalCluster)
     .adds(SonoffTRVZBTExternalSetpointCluster)
+    .adds(SonoffTRVZBTScheduleCluster)
+    .child_device(
+        "schedule",
+        translation_key="schedule",
+        fallback_name="Schedule",
+    )
+    .adds_entity(
+        ZCLEnumSelectEntity,
+        endpoint_id=1,
+        cluster_id=SonoffTRVZBTScheduleCluster.cluster_id,
+        attribute_name="group_to_edit",
+        enum=SonoffScheduleGroup,
+        entity_type=EntityType.STANDARD,
+        force_create=True,
+        unique_id_suffix="group_to_edit",
+        child_device_id="schedule",
+        translation_key="group_to_edit",
+        fallback_name="Group to edit",
+    )
+    .enum(
+        attribute_name="day_to_edit",
+        enum_class=SonoffScheduleDay,
+        cluster_id=SonoffTRVZBTScheduleCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
+        unique_id_suffix="day_to_edit",
+        child_device_id="schedule",
+        translation_key="day_to_edit",
+        fallback_name="Day to edit",
+    )
+    .command_button(
+        "clear_periods",
+        SonoffTRVZBTScheduleCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
+        child_device_id="schedule",
+        translation_key="clear_periods",
+        fallback_name="Clear periods",
+    )
+    .adds_entity(
+        SonoffScheduleCopyToSelect,
+        endpoint_id=1,
+        cluster_id=SonoffTRVZBTScheduleCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
+        unique_id_suffix="copy_periods_to",
+        child_device_id="schedule",
+        translation_key="copy_periods_to",
+        fallback_name="Copy periods to",
+    )
     .removes(OnOff.cluster_id)
     # The Identify command has no visible effect on the device.
     .removes_entity(EntityFilter(entity_cls=IdentifyButton))
@@ -951,8 +1461,10 @@ trvzbt_base = (
         enum_class=SonoffScheduleGroup,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_type=EntityType.STANDARD,
-        translation_key="active_schedule_group",
-        fallback_name="Active schedule group",
+        unique_id_suffix="active_group",
+        child_device_id="schedule",
+        translation_key="active_group",
+        fallback_name="Active group",
     )
     .adds_entity(
         WriteAttributeButton,
@@ -1099,6 +1611,35 @@ trvzbt_base = (
         fallback_name="Bluetooth pairing status",
     )
 )
+
+for period in range(1, 13):
+    (
+        trvzbt_base.adds_entity(
+            SonoffScheduleStartTime,
+            endpoint_id=1,
+            cluster_id=SonoffTRVZBTScheduleCluster.cluster_id,
+            period=period,
+            force_create=True,
+            unique_id_suffix=f"schedule_period_{period}_start_time",
+            child_device_id="schedule",
+            translation_key="schedule_period_start_time",
+            translation_placeholders={"index": str(period)},
+            fallback_name=f"Period {period:02d} start time",
+        )
+        .adds_entity(
+            SonoffScheduleTemperature,
+            endpoint_id=1,
+            cluster_id=SonoffTRVZBTScheduleCluster.cluster_id,
+            period=period,
+            force_create=True,
+            unique_id_suffix=f"schedule_period_{period}_temperature",
+            child_device_id="schedule",
+            translation_key="schedule_period_temperature",
+            translation_placeholders={"index": str(period)},
+            fallback_name=f"Period {period:02d} temperature",
+        )
+    )
+
 
 (
     trvzbt_base.clone(omit_man_model_data=False)

@@ -1,5 +1,5 @@
 """SONOFF TRV-ZBT thermostatic radiator valve."""
-
+# TODO: Implement schedule group editing in a dedicated child device.
 from typing import Any
 from zha.application.platforms.button import WriteAttributeButton
 from zha.application.helpers import write_attributes_safe
@@ -74,11 +74,6 @@ class SonoffOperatingMode(t.enum8):
 class SonoffOperationStatus(t.enum8):
     """Operation result."""
 
-    # TODO: Verify whether these represent the current status or the last operation
-    # result, and confirm the supported values before finalizing entity names.
-    # 0x6037: Check startup, during/after manual and automatic calibration, and reboot.
-    # 0x10: Check whether the response confirms the command or actual pairing,
-    # and whether further responses occur on timeout or disconnection.
     Success = 0x00
     Failed = 0x01
 
@@ -876,6 +871,7 @@ trvzbt_base = (
         attribute_name="hourly_heating_percentage",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_type=EntityType.DIAGNOSTIC,
+        initially_disabled=True,
         suggested_display_precision=0,
         unit=PERCENTAGE,
         translation_key="hourly_heating_percentage",
@@ -886,7 +882,7 @@ trvzbt_base = (
         enum_class=SonoffOperatingMode,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_platform=EntityPlatform.SENSOR,
-        entity_type=EntityType.DIAGNOSTIC,
+        entity_type=EntityType.STANDARD,
         translation_key="operating_mode",
         fallback_name="Operating mode",
     )
@@ -902,6 +898,7 @@ trvzbt_base = (
     .number(
         attribute_name="external_temperature_sensor_value",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
         min_value=-29.9,
         max_value=99.9,
         step=0.1,
@@ -937,6 +934,7 @@ trvzbt_base = (
     .number(
         attribute_name="external_setpoint_temperature",
         cluster_id=SonoffTRVZBTExternalSetpointCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
         min_value=5,
         max_value=30,
         step=0.5,
@@ -950,6 +948,7 @@ trvzbt_base = (
         attribute_name="active_schedule_group",
         enum_class=SonoffScheduleGroup,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
+        entity_type=EntityType.STANDARD,
         translation_key="active_schedule_group",
         fallback_name="Active schedule group",
     )
@@ -1111,12 +1110,9 @@ trvzbt_base = (
     .sensor(
         attribute_name="valve_position",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        entity_type=EntityType.DIAGNOSTIC,
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=0,
         unit=PERCENTAGE,
-        # TODO: Verify when 0xFF or values above 100 are reported and whether
-        # they should be ignored before caching to preserve the last valid position.
         translation_key="valve_position",
         fallback_name="Valve position",
     )

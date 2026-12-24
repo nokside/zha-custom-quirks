@@ -1,15 +1,15 @@
 """SONOFF TRV-ZBT thermostatic radiator valve."""
 
 from typing import Any
-
+from zha.application.platforms.button import WriteAttributeButton
 from zha.application.helpers import write_attributes_safe
 from zha.application.platforms.climate import Thermostat as ZHAThermostat
 from zha.application.platforms.climate.const import ClimateEntityFeature, HVACMode, Preset, ZCL_TEMP
 from zha.application.platforms.number import (
-    MaxHeatSetpointLimit,
-    MinHeatSetpointLimit,
     ThermostatLocalTempCalibration,
+    ZCLTemperatureEntity,
 )
+
 import zigpy.types as t
 from zigpy.zcl import (
     AttributeReadEvent,
@@ -18,6 +18,7 @@ from zigpy.zcl import (
     AttributeWrittenEvent,
     foundation,
 )
+from zigpy.zcl.clusters.general import OnOff
 from zigpy.zcl.clusters.hvac import SystemMode, Thermostat
 from zigpy.zcl.foundation import Array, BaseAttributeDefs, BaseCommandDefs, ZCLAttributeDef, ZCLCommandDef
 
@@ -25,7 +26,6 @@ from zhaquirks import LocalDataCluster
 from zhaquirks.builder import (
     PERCENTAGE,
     BinarySensorDeviceClass,
-    EntityFilter,
     EntityPlatform,
     EntityType,
     NumberDeviceClass,
@@ -38,37 +38,33 @@ from zhaquirks.builder import (
 from zhaquirks.clusters import CustomCluster
 
 
-def decode_open_window(value: Array) -> bool | None:
+def decode_window_state(value: Array) -> bool | None:
     """Decode the open window HVAC notification."""
-    # Verify whether an empty notification should be treated as a closed window instead of unknown.
     data = value.value
     if len(data) < 3 or data[0] != 0x00 or data[1] < 1:
         return None
     return data[2] == 0x01
 
 
-class SonoffScreenDirection(t.enum8):
+class DisplayOrientation(t.enum8):
     """Display orientation."""
 
-    Degree_0 = 0x00
-    Degree_90 = 0x01
-    Degree_180 = 0x02
-    Degree_270 = 0x03
+    _0_degrees = 0x00
+    _90_degrees = 0x01
+    _180_degrees = 0x02
+    _270_degrees = 0x03
 
 
 class SonoffLowBatteryValveState(t.enum8):
     """Valve position when the battery is too low."""
 
     Close = 0x00
-    Open_30 = 0x1E
+    Open_30_percent = 0x1E
 
 
-class SonoffDeviceWorkMode(t.enum8):
+class SonoffOperatingMode(t.enum8):
     """Device operating mode."""
 
-    # Verify supported work modes and reporting behavior of attribute 0x0018.
-    Single_fire = 0x00
-    Zero_fire = 0x01
     Frost_protection = 0x02
     Manual = 0x03
     Schedule = 0x04
@@ -90,9 +86,9 @@ class SonoffOperationStatus(t.enum8):
 class SonoffScheduleGroup(t.enum8):
     """Active weekly schedule group."""
 
-    Schedule_1 = 0x00
-    Schedule_2 = 0x01
-    Schedule_3 = 0x02
+    _1 = 0x00
+    _2 = 0x01
+    _3 = 0x02
 
 
 class SonoffTemperatureSensorStatus(t.enum8):
@@ -100,11 +96,14 @@ class SonoffTemperatureSensorStatus(t.enum8):
 
     Internal = 0x00
     External = 0x01
-    External_offline = 0x02
-    External_reconnected = 0x03
-    # TODO: Verify when 0x03 is reported and whether 0x02 always coincides
-    # with fault_code bit 0x0020. If the switch and fault sensor cover all
-    # relevant states, remove the redundant diagnostic enum sensor.
+    Internal_due_to_external_sensor_timeout = 0x02
+
+    @classmethod
+    def _missing_(cls, value):
+        """The device report 0x03, which also represents the external temperature source."""
+        if value == 0x03:
+            return cls.External
+        return super()._missing_(value)
 
 
 class SonoffTemporaryMode(t.enum8):
@@ -136,19 +135,19 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="r",
             manufacturer_code=None,
         )
-        device_work_mode = ZCLAttributeDef(
+        operating_mode = ZCLAttributeDef(
             id=0x0018,
             type=t.uint8_t,
             access="r",
             manufacturer_code=None,
         )
-        screen_direction = ZCLAttributeDef(
+        display_orientation = ZCLAttributeDef(
             id=0x0021,
             type=t.uint8_t,
             access="rw",
             manufacturer_code=None,
         )
-        open_window = ZCLAttributeDef(
+        open_window_detection = ZCLAttributeDef(
             id=0x6000,
             type=t.Bool,
             access="rw",
@@ -214,20 +213,19 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        temperature_control_accuracy = ZCLAttributeDef(
+        heating_start_hysteresis = ZCLAttributeDef(
             id=0x6011,
             type=t.int16s,
             access="rw",
             manufacturer_code=None,
         )
-        # Verify attribute support and value range on the device.
-        temperature_trigger_of_valve_closing = ZCLAttributeDef(
+        heating_stop_hysteresis = ZCLAttributeDef(
             id=0x6012,
             type=t.int16s,
             access="rw",
             manufacturer_code=None,
         )
-        temperature_control_mode = ZCLAttributeDef(
+        adaptive_temperature_control = ZCLAttributeDef(
             id=0x6013,
             type=t.enum8,
             access="rw",
@@ -245,7 +243,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        temporary_mode_target_temperature = ZCLAttributeDef(
+        temporary_mode_setpoint_temperature = ZCLAttributeDef(
             id=0x6016,
             type=t.int16s,
             access="rw",
@@ -257,7 +255,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rw",
             manufacturer_code=None,
         )
-        weekly_schedule_active_num = ZCLAttributeDef(
+        active_schedule_group = ZCLAttributeDef(
             id=0x601D,
             type=t.uint8_t,
             access="rw",
@@ -275,10 +273,10 @@ class SonoffTRVZBTCluster(CustomCluster):
             access="rp",
             manufacturer_code=None,
         )
-        heat_percentage_hour = ZCLAttributeDef(
+        hourly_heating_percentage = ZCLAttributeDef(
             id=0x6033,
             type=t.uint8_t,
-            access="r",
+            access="rp",
             manufacturer_code=None,
         )
         valve_calibration = ZCLAttributeDef(
@@ -333,21 +331,21 @@ class SonoffTRVZBTCluster(CustomCluster):
             AttributeUpdatedEvent,
             AttributeWrittenEvent,
         ):
-            self.on_event(event_type.event_type, self._handle_thermostat_linkage)
+            self.on_event(event_type.event_type, self._handle_external_setpoint)
 
-    def _handle_thermostat_linkage(
+    def _handle_external_setpoint(
         self,
         event: AttributeReadEvent
         | AttributeReportedEvent
         | AttributeUpdatedEvent
         | AttributeWrittenEvent,
     ) -> None:
-        """Synchronize thermostat linkage settings from the device."""
+        """Synchronize external setpoint control from the device."""
         if event.attribute_id != self.AttributeDefs.remote_attribute_linkage.id:
             return
         if isinstance(event, AttributeWrittenEvent) and event.status != foundation.Status.SUCCESS:
             return
-        self.endpoint.sonoff_trv_zbt_linkage.update_thermostat_linkage(event.value)
+        self.endpoint.sonoff_trv_zbt_external_setpoint.update_external_setpoint_control(event.value)
 
     def handle_cluster_request(self, hdr, args, *, dst_addressing=None):
         """Handle Bluetooth pairing responses."""
@@ -357,7 +355,7 @@ class SonoffTRVZBTCluster(CustomCluster):
             and args.prefix == 0x03
         ):
             self.endpoint.sonoff_trv_zbt_local.update_attribute(
-                SonoffTRVZBTLocalCluster.AttributeDefs.bluetooth_pairing_status.id,
+                SonoffTRVZBTLocalCluster.AttributeDefs.bluetooth_pairing_command_result.id,
                 SonoffOperationStatus.Success
                 if args.status == 0x00
                 else SonoffOperationStatus.Failed,
@@ -366,7 +364,7 @@ class SonoffTRVZBTCluster(CustomCluster):
 
 
     async def apply_custom_configuration(self, *args, **kwargs) -> None:
-        """Read attributes used by climate presets and local linkage entities."""
+        """Read attributes used by climate presets and external setpoint entities."""
         try:
             await self.read_attributes(
                 [
@@ -386,63 +384,60 @@ class SonoffTRVZBTLocalCluster(LocalDataCluster):
     class AttributeDefs(BaseAttributeDefs):
         """Local attributes."""
 
-        bluetooth_pairing_status = ZCLAttributeDef(
+        bluetooth_pairing_command_result = ZCLAttributeDef(
             id=0x0000,
             type=SonoffOperationStatus,
             manufacturer_code=None,
         )
 
-        boost_duration = ZCLAttributeDef(
+        thermostat_boost_duration = ZCLAttributeDef(
             id=0x0001,
             type=t.uint16_t,
             manufacturer_code=None,
         )
 
-        timer_duration = ZCLAttributeDef(
+        thermostat_timer_duration = ZCLAttributeDef(
             id=0x0002,
             type=t.uint16_t,
             manufacturer_code=None,
         )
-        timer_target_temperature = ZCLAttributeDef(
+        timer_setpoint_temperature = ZCLAttributeDef(
             id=0x0003,
             type=t.int16s,
             manufacturer_code=None,
         )
 
-    _VALID_ATTRIBUTES = {AttributeDefs.bluetooth_pairing_status.id}
+    _VALID_ATTRIBUTES = {AttributeDefs.bluetooth_pairing_command_result.id}
     _DEFAULT_VALUES = {
-        AttributeDefs.boost_duration.id: 5,
-        AttributeDefs.timer_duration.id: 5,
-        AttributeDefs.timer_target_temperature.id: 3000,
+        AttributeDefs.thermostat_boost_duration.id: 5,
+        AttributeDefs.thermostat_timer_duration.id: 5,
+        AttributeDefs.timer_setpoint_temperature.id: 3000,
     }
 
-    # TODO: Apply duration and timer temperature changes to the active preset.
-    # Verify whether individual parameter writes restart the countdown.
 
-
-class SonoffTRVZBTLinkageCluster(LocalDataCluster):
-    """Local thermostat linkage settings."""
+class SonoffTRVZBTExternalSetpointCluster(LocalDataCluster):
+    """Local external setpoint settings."""
 
     cluster_id = 0xFCFD
-    ep_attribute = "sonoff_trv_zbt_linkage"
+    ep_attribute = "sonoff_trv_zbt_external_setpoint"
 
     class AttributeDefs(BaseAttributeDefs):
-        """Local thermostat linkage attributes."""
+        """Local external setpoint attributes."""
 
-        remote_temperature_linkage = ZCLAttributeDef(
+        external_setpoint_control = ZCLAttributeDef(
             id=0x0004,
             type=t.Bool,
             manufacturer_code=None,
         )
-        remote_setpoint_temperature = ZCLAttributeDef(
+        external_setpoint_temperature = ZCLAttributeDef(
             id=0x0005,
             type=t.int16s,
             manufacturer_code=None,
         )
 
     _DEFAULT_VALUES = {
-        AttributeDefs.remote_temperature_linkage.id: False,
-        AttributeDefs.remote_setpoint_temperature.id: 2000,
+        AttributeDefs.external_setpoint_control.id: False,
+        AttributeDefs.external_setpoint_temperature.id: 2000,
     }
 
     @staticmethod
@@ -473,12 +468,12 @@ class SonoffTRVZBTLinkageCluster(LocalDataCluster):
             return None
         return None
 
-    def update_thermostat_linkage(self, value: Array) -> None:
-        """Update the thermostat linkage state."""
+    def update_external_setpoint_control(self, value: Array) -> None:
+        """Update the external setpoint control state."""
         linkage = self._decode_thermostat_linkage(value)
         if linkage is not None:
             self.update_attribute(
-                self.AttributeDefs.remote_temperature_linkage.id, linkage
+                self.AttributeDefs.external_setpoint_control.id, linkage
             )
 
     async def write_attributes(
@@ -492,8 +487,8 @@ class SonoffTRVZBTLinkageCluster(LocalDataCluster):
             for attr, value in attributes.items()
         }
 
-        linkage_id = self.AttributeDefs.remote_temperature_linkage.id
-        temperature_id = self.AttributeDefs.remote_setpoint_temperature.id
+        linkage_id = self.AttributeDefs.external_setpoint_control.id
+        temperature_id = self.AttributeDefs.external_setpoint_temperature.id
         linkage = attributes.pop(linkage_id, None)
 
         results = await super().write_attributes(attributes, **kwargs)
@@ -517,9 +512,6 @@ class SonoffTRVZBTLinkageCluster(LocalDataCluster):
 
 class TRVZBTThermostat(ZHAThermostat):
     """TRV-ZBT climate with scheduled heating and a single setpoint."""
-
-    DEFAULT_MAX_TEMP = 30
-    DEFAULT_MIN_TEMP = 5
 
     SYSTEM_TO_HVAC = {
         SystemMode.Off: HVACMode.OFF,
@@ -614,35 +606,37 @@ class TRVZBTThermostat(ZHAThermostat):
         mode = self.PRESET_TO_MODE[preset_mode]
         cluster = self._cluster.endpoint.sonoff_trv_zbt
         attrs = SonoffTRVZBTCluster.AttributeDefs
-        # Verify that the device supports writing 0x6015 and 0x6016 together.
         if mode == SonoffTemporaryMode.Boost:
             duration = self._cluster.endpoint.sonoff_trv_zbt_local.get(
-                SonoffTRVZBTLocalCluster.AttributeDefs.boost_duration.name
+                SonoffTRVZBTLocalCluster.AttributeDefs.thermostat_boost_duration.name
             )
             await write_attributes_safe(
                 cluster,
                 {
                     attrs.temporary_mode_duration.name: duration * 60,
-                    attrs.temporary_mode_target_temperature.name: 3000,
+                    attrs.temporary_mode_setpoint_temperature.name: self._max_heat_setpoint_limit,
                 },
             )
         elif mode == SonoffTemporaryMode.Timer:
             local_cluster = self._cluster.endpoint.sonoff_trv_zbt_local
             duration = local_cluster.get(
-                SonoffTRVZBTLocalCluster.AttributeDefs.timer_duration.name
+                SonoffTRVZBTLocalCluster.AttributeDefs.thermostat_timer_duration.name
             )
             temperature = local_cluster.get(
-                SonoffTRVZBTLocalCluster.AttributeDefs.timer_target_temperature.name
+                SonoffTRVZBTLocalCluster.AttributeDefs.timer_setpoint_temperature.name
+            )
+            temperature = max(
+                self._min_heat_setpoint_limit,
+                min(temperature, self._max_heat_setpoint_limit),
             )
             await write_attributes_safe(
                 cluster,
                 {
                     attrs.temporary_mode_duration.name: duration * 60,
-                    attrs.temporary_mode_target_temperature.name: temperature,
+                    attrs.temporary_mode_setpoint_temperature.name: temperature,
                 },
             )
 
-        # Verify that the device supports exiting temporary mode by writing 0xFF.
         await write_attributes_safe(cluster, {attrs.temporary_mode.name: mode})
         self.maybe_emit_state_changed_event()
 
@@ -677,15 +671,54 @@ class TRVZBTLocalTempCalibration(ThermostatLocalTempCalibration):
     _attr_native_step = 0.2
 
 
+class TRVZBTTimerSetpointTemperature(ZCLTemperatureEntity):
+    """Timer setpoint temperature with dynamic heating limits."""
+
+    _attribute_name = "timer_setpoint_temperature"
+    _attr_native_step = 0.5
+
+    _capability_attribute_names = frozenset(
+        {
+            Thermostat.AttributeDefs.min_heat_setpoint_limit.name,
+            Thermostat.AttributeDefs.max_heat_setpoint_limit.name,
+        }
+    )
+
+    def recompute_capabilities(self) -> None:
+        """Recompute temperature limits."""
+        super().recompute_capabilities()
+        thermostat = self._cluster.endpoint.thermostat
+        attrs = Thermostat.AttributeDefs
+
+        self._attr_native_min_value = thermostat.get(
+            attrs.min_heat_setpoint_limit.name, 500
+        ) * self._multiplier
+
+        self._attr_native_max_value = thermostat.get(
+            attrs.max_heat_setpoint_limit.name, 3000
+        ) * self._multiplier
+
+    def on_add(self) -> None:
+        """Listen for thermostat limit changes."""
+        super().on_add()
+        thermostat = self._cluster.endpoint.thermostat
+        for event_type in (
+            AttributeReadEvent,
+            AttributeReportedEvent,
+            AttributeUpdatedEvent,
+            AttributeWrittenEvent,
+        ):
+            self._on_remove_callbacks.append(
+                thermostat.on_event(event_type.event_type, self.handle_attribute_updated)
+            )
+
+
 trvzbt_base = (
     QuirkBuilder("SONOFF", "TRV-ZBT")
     .replaces(SonoffTRVZBTCluster)
     .adds(SonoffTRVZBTLocalCluster)
-    .adds(SonoffTRVZBTLinkageCluster)
-    .removes_entity(
-        EntityFilter(entity_cls=MinHeatSetpointLimit, endpoint_id=1),
-        EntityFilter(entity_cls=MaxHeatSetpointLimit, endpoint_id=1),
-    )
+    .adds(SonoffTRVZBTExternalSetpointCluster)
+    .removes(OnOff.cluster_id)
     .replaces_entity(
         ZHAThermostat,
         TRVZBTThermostat,
@@ -705,16 +738,16 @@ trvzbt_base = (
         fallback_name="Child lock",
     )
     .enum(
-        attribute_name="screen_direction",
-        enum_class=SonoffScreenDirection,
+        attribute_name="display_orientation",
+        enum_class=DisplayOrientation,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        translation_key="screen_direction",
-        fallback_name="Screen direction",
+        translation_key="display_orientation",
+        fallback_name="Display orientation",
     )
     .switch(
-        attribute_name="open_window",
+        attribute_name="open_window_detection",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        translation_key="open_window",
+        translation_key="open_window_detection",
         fallback_name="Open window detection",
     )
     .number(
@@ -801,24 +834,36 @@ trvzbt_base = (
         fallback_name="Idle valve position",
     )
     .number(
-        attribute_name="temperature_control_accuracy",
+        attribute_name="heating_start_hysteresis",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         min_value=-1,
         max_value=-0.2,
-        step=0.2,
+        step=0.1,
         multiplier=0.01,
         device_class=NumberDeviceClass.TEMPERATURE_DELTA,
         unit=UnitOfTemperature.CELSIUS,
-        translation_key="temperature_control_accuracy",
-        fallback_name="Temperature control accuracy",
+        translation_key="heating_start_hysteresis",
+        fallback_name="Heating start hysteresis",
+    )
+    .number(
+        attribute_name="heating_stop_hysteresis",
+        cluster_id=SonoffTRVZBTCluster.cluster_id,
+        min_value=0,
+        max_value=1,
+        step=0.1,
+        multiplier=0.01,
+        device_class=NumberDeviceClass.TEMPERATURE_DELTA,
+        unit=UnitOfTemperature.CELSIUS,
+        translation_key="heating_stop_hysteresis",
+        fallback_name="Heating stop hysteresis",
     )
     .switch(
-        attribute_name="temperature_control_mode",
+        attribute_name="adaptive_temperature_control",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         on_value=2,
         off_value=1,
-        translation_key="temperature_control_mode",
-        fallback_name="Smart temperature control",
+        translation_key="adaptive_temperature_control",
+        fallback_name="Adaptive temperature control",
     )
     .enum(
         attribute_name="low_battery_valve_position",
@@ -828,22 +873,22 @@ trvzbt_base = (
         fallback_name="Low battery valve position",
     )
     .sensor(
-        attribute_name="heat_percentage_hour",
+        attribute_name="hourly_heating_percentage",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_type=EntityType.DIAGNOSTIC,
         suggested_display_precision=0,
         unit=PERCENTAGE,
-        translation_key="heat_percentage_hour",
-        fallback_name="Heating percentage over the last hour",
+        translation_key="hourly_heating_percentage",
+        fallback_name="Hourly heating percentage",
     )
     .enum(
-        attribute_name="device_work_mode",
-        enum_class=SonoffDeviceWorkMode,
+        attribute_name="operating_mode",
+        enum_class=SonoffOperatingMode,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         entity_platform=EntityPlatform.SENSOR,
         entity_type=EntityType.DIAGNOSTIC,
-        translation_key="device_work_mode",
-        fallback_name="Device work mode",
+        translation_key="operating_mode",
+        fallback_name="Operating mode",
     )
     .enum(
         attribute_name="valve_calibration_status",
@@ -857,11 +902,11 @@ trvzbt_base = (
     .number(
         attribute_name="external_temperature_sensor_value",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        # Verify the value range on the device.
-        min_value=-10,
-        max_value=50,
+        min_value=-29.9,
+        max_value=99.9,
         step=0.1,
         multiplier=0.01,
+        mode="box",
         device_class=NumberDeviceClass.TEMPERATURE,
         unit=UnitOfTemperature.CELSIUS,
         translation_key="external_temperature_sensor_value",
@@ -880,39 +925,41 @@ trvzbt_base = (
         entity_platform=EntityPlatform.SENSOR,
         entity_type=EntityType.DIAGNOSTIC,
         initially_disabled=True,
-        unique_id_suffix="temperature_sensor_status",
         translation_key="temperature_sensor_status",
         fallback_name="Temperature sensor status",
     )
     .switch(
-        attribute_name="remote_temperature_linkage",
-        cluster_id=SonoffTRVZBTLinkageCluster.cluster_id,
-        translation_key="remote_temperature_linkage",
-        fallback_name="Thermostat linkage",
+        attribute_name="external_setpoint_control",
+        cluster_id=SonoffTRVZBTExternalSetpointCluster.cluster_id,
+        translation_key="external_setpoint_control",
+        fallback_name="External setpoint control",
     )
     .number(
-        attribute_name="remote_setpoint_temperature",
-        cluster_id=SonoffTRVZBTLinkageCluster.cluster_id,
+        attribute_name="external_setpoint_temperature",
+        cluster_id=SonoffTRVZBTExternalSetpointCluster.cluster_id,
         min_value=5,
         max_value=30,
         step=0.5,
         multiplier=0.01,
         device_class=NumberDeviceClass.TEMPERATURE,
         unit=UnitOfTemperature.CELSIUS,
-        translation_key="remote_setpoint_temperature",
-        fallback_name="Thermostat linkage target temperature",
+        translation_key="external_setpoint_temperature",
+        fallback_name="External setpoint temperature",
     )
     .enum(
-        attribute_name="weekly_schedule_active_num",
+        attribute_name="active_schedule_group",
         enum_class=SonoffScheduleGroup,
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        translation_key="weekly_schedule_active_num",
+        translation_key="active_schedule_group",
         fallback_name="Active schedule group",
     )
-    .write_attr_button(
+    .adds_entity(
+        WriteAttributeButton,
+        endpoint_id=1,
+        cluster_id=SonoffTRVZBTCluster.cluster_id,
         attribute_name="valve_calibration",
         attribute_value=0x01,
-        cluster_id=SonoffTRVZBTCluster.cluster_id,
+        entity_type=EntityType.CONFIG,
         translation_key="calibrate_valve",
         fallback_name="Calibrate valve",
     )
@@ -949,18 +996,18 @@ trvzbt_base = (
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         attribute_converter=lambda value: bool(value & 0x0008),
         device_class=BinarySensorDeviceClass.PROBLEM,
-        unique_id_suffix="low_battery_for_firmware_upgrade",
-        translation_key="low_battery_for_firmware_upgrade",
-        fallback_name="Low battery for firmware upgrade",
+        unique_id_suffix="firmware_update_battery_status",
+        translation_key="firmware_update_battery_status",
+        fallback_name="Firmware update battery status",
     )
     .binary_sensor(
         attribute_name="fault_code",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
         attribute_converter=lambda value: bool(value & 0x0010),
         device_class=BinarySensorDeviceClass.PROBLEM,
-        unique_id_suffix="battery_status_abnormal",
-        translation_key="battery_status_abnormal",
-        fallback_name="Battery status abnormal",
+        unique_id_suffix="battery_fault",
+        translation_key="battery_fault",
+        fallback_name="Battery fault",
     )
     .binary_sensor(
         attribute_name="fault_code",
@@ -974,46 +1021,43 @@ trvzbt_base = (
     .binary_sensor(
         attribute_name="hvac_message_notification",
         cluster_id=SonoffTRVZBTCluster.cluster_id,
-        attribute_converter=decode_open_window,
+        attribute_converter=decode_window_state,
         entity_type=EntityType.STANDARD,
         device_class=BinarySensorDeviceClass.WINDOW,
-        translation_key="open_window_detected",
-        fallback_name="Open window detected",
+        fallback_name="Window",
     )
     .number(
-        attribute_name="boost_duration",
+        attribute_name="thermostat_boost_duration",
         cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
-        entity_type=EntityType.STANDARD,
         min_value=1,
         max_value=180,
         step=1,
         unit=UnitOfTime.MINUTES,
-        translation_key="boost_duration",
+        device_class=NumberDeviceClass.DURATION,
+        mode="box",
+        translation_key="thermostat_boost_duration",
         fallback_name="Boost duration",
     )
     .number(
-        attribute_name="timer_duration",
+        attribute_name="thermostat_timer_duration",
         cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
-        entity_type=EntityType.STANDARD,
         min_value=1,
         max_value=1440,
         step=1,
         unit=UnitOfTime.MINUTES,
-        translation_key="timer_duration",
+        device_class=NumberDeviceClass.DURATION,
+        mode="box",
+        translation_key="thermostat_timer_duration",
         fallback_name="Timer duration",
     )
-    .number(
-        attribute_name="timer_target_temperature",
+    .adds_entity(
+        TRVZBTTimerSetpointTemperature,
+        endpoint_id=1,
         cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
-        entity_type=EntityType.STANDARD,
-        min_value=5,
-        max_value=30,
-        step=0.5,
-        multiplier=0.01,
         device_class=NumberDeviceClass.TEMPERATURE,
-        unit=UnitOfTemperature.CELSIUS,
-        translation_key="timer_target_temperature",
-        fallback_name="Timer target temperature",
+        mode="auto",
+        translation_key="timer_setpoint_temperature",
+        fallback_name="Timer setpoint temperature",
     )
     .command_button(
         command_name="bluetooth_pairing",
@@ -1025,9 +1069,9 @@ trvzbt_base = (
             "expect_reply": False,
             "disable_default_response": True,
         },
-        unique_id_suffix="bluetooth_pairing_start",
-        translation_key="bluetooth_pairing_start",
-        fallback_name="Bluetooth pairing start",
+        unique_id_suffix="start_bluetooth_pairing",
+        translation_key="start_bluetooth_pairing",
+        fallback_name="Start Bluetooth pairing",
     )
     .command_button(
         command_name="bluetooth_pairing",
@@ -1039,17 +1083,18 @@ trvzbt_base = (
             "expect_reply": False,
             "disable_default_response": True,
         },
-        unique_id_suffix="bluetooth_pairing_stop",
-        translation_key="bluetooth_pairing_stop",
-        fallback_name="Bluetooth pairing stop",
+        unique_id_suffix="stop_bluetooth_pairing",
+        translation_key="stop_bluetooth_pairing",
+        fallback_name="Stop Bluetooth pairing",
     )
     .enum(
-        attribute_name="bluetooth_pairing_status",
+        attribute_name="bluetooth_pairing_command_result",
         enum_class=SonoffOperationStatus,
         cluster_id=SonoffTRVZBTLocalCluster.cluster_id,
         entity_platform=EntityPlatform.SENSOR,
         entity_type=EntityType.DIAGNOSTIC,
-        translation_key="bluetooth_pairing_status",
+        initially_disabled=True,
+        translation_key="bluetooth_pairing_command_result",
         fallback_name="Bluetooth pairing status",
     )
 )
